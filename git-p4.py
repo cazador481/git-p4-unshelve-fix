@@ -135,10 +135,7 @@ def p4_build_cmd(cmd):
     real_cmd += cmd
 
     # now check that we can actually talk to the server
-    global p4_access_checked
-    if not p4_access_checked:
-        p4_access_checked = True    # suppress access checks in p4_check_access itself
-        p4_check_access()
+    p4_check_access_once()
 
     return real_cmd
 
@@ -527,6 +524,16 @@ def p4_check_access(min_expiration=1):
         die_bad_access("unknown error code {0}".format(code))
 
 
+def p4_check_access_once():
+    """Run p4_check_access() unless this process already did so, e.g. through
+       p4_build_cmd().
+       """
+    global p4_access_checked
+    if not p4_access_checked:
+        p4_access_checked = True    # suppress access checks in p4_check_access itself
+        p4_check_access()
+
+
 _p4_version_string = None
 
 
@@ -717,6 +724,59 @@ def p4_describe(change, shelved=False):
     return d
 
 
+def p4_describe_many(changes):
+    """Describe several changes with a single "p4 describe -s". Returns the
+       list of dicts p4_describe() would return, in the same order, or None if
+       anything about the reply is unexpected: callers then fall back to
+       p4_describe() per change, which reports the problem for the right
+       change.
+       """
+
+    ds = p4CmdList(["describe", "-s"] + [str(c) for c in changes],
+                   skip_info=True)
+    if len(ds) != len(changes):
+        return None
+    for change, d in zip(changes, ds):
+        if ("p4ExitCode" in d or d.get("code") == "error" or "time" not in d
+                or d.get("change") != str(change)):
+            return None
+    return ds
+
+
+def p4_parallel_executor(maxWorkers=None):
+    """Return a ThreadPoolExecutor to run independent, read-only p4 queries
+       (each costing a server round trip) several at a time, or None when
+       they are to run one after the other: git-p4.parallelQueries (default 4)
+       is 1 or less, or there is no concurrent.futures.
+       """
+
+    workers = gitConfigInt("git-p4.parallelQueries")
+    if workers is None:
+        workers = 4
+    if maxWorkers is not None:
+        workers = min(workers, maxWorkers)
+    if workers <= 1:
+        return None
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+    except ImportError:
+        return None
+    return ThreadPoolExecutor(max_workers=workers)
+
+
+def p4_run_parallel(func, items):
+    """Return [func(item) for item in items], running several calls at a time
+       if p4_parallel_executor() allows it.
+       """
+
+    items = list(items)
+    executor = p4_parallel_executor(len(items))
+    if executor is None:
+        return [func(item) for item in items]
+    with executor:
+        return list(executor.map(func, items))
+
+
 def split_p4_type(p4type):
     """Canonicalize the p4 type and return a tuple of the base type, plus any
        modifiers.  See "p4 help filetypes" for a list and explanation.
@@ -877,6 +937,44 @@ def getGitTags():
     return gitTags
 
 
+_re_p4_change_claim = re.compile(br'change = (\d+)\]')
+
+
+def gitCommitsByP4Change(changelists):
+    r"""Find the git commits that import the given p4 changelists with one pass
+       over the history, instead of one
+       "git rev-list --max-count=1 :/\[git-p4:.*change = N\]" search per
+       changelist. A commit claims the changelist N exactly when that regular
+       expression matches its message: the POSIX regular expression git uses
+       is not line based, so "change = N]" may be anywhere after the first
+       "[git-p4:", on any later line.
+
+       Returns {changelist: commit} for the changelists that exactly one
+       commit claims. When several commits do, which one "git rev-list :/"
+       returns depends on the order git walks the history, and when none does
+       it is the caller who has to be sure: callers ask git again for the
+       changelists missing from the result.
+       """
+
+    wanted = set(changelists)
+    claims = {}
+    log = read_pipe(["git", "log", "--all", "--no-show-signature",
+                     "--fixed-strings", "--grep=[git-p4:",
+                     "--format=%H%x00%B%x01"],
+                    ignore_error=True, raw=True)
+    for record in log.split(b'\x01'):
+        sha, _, message = record.lstrip(b'\n').partition(b'\x00')
+        start = message.find(b'[git-p4:')
+        if start < 0:
+            continue
+        for m in _re_p4_change_claim.finditer(message, start):
+            changelist = int(m.group(1))
+            if changelist in wanted:
+                claims.setdefault(changelist, set()).add(sha)
+    return dict((changelist, shas.pop().decode())
+                for changelist, shas in claims.items() if len(shas) == 1)
+
+
 _diff_tree_pattern = None
 
 
@@ -1003,35 +1101,47 @@ def p4KeyWhichCanBeDirectlyDecoded(key):
     return True
 
 
-def p4CmdList(cmd, stdin=None, stdin_mode='w+b', cb=None, skip_info=False,
-        errors_as_exceptions=False, *k, **kw):
+class P4CmdStream(object):
+    """Iterate over the marshalled output of "p4 -G cmd", one decoded entry at
+       a time. exit_code is set once the iteration has finished.
+       """
 
-    cmd = p4_build_cmd(["-G"] + cmd)
-    if verbose:
-        sys.stderr.write("Opening pipe: {}\n".format(' '.join(cmd)))
+    def __init__(self, cmd, stdin=None, stdin_mode='w+b', skip_info=False,
+                 k=(), kw=None):
+        cmd = p4_build_cmd(["-G"] + cmd)
+        if verbose:
+            sys.stderr.write("Opening pipe: {}\n".format(' '.join(cmd)))
 
-    # Use a temporary file to avoid deadlocks without
-    # subprocess.communicate(), which would put another copy
-    # of stdout into memory.
-    stdin_file = None
-    if stdin is not None:
-        stdin_file = tempfile.TemporaryFile(prefix='p4-stdin', mode=stdin_mode)
-        if not isinstance(stdin, list):
-            stdin_file.write(stdin)
-        else:
-            for i in stdin:
-                stdin_file.write(encode_text_stream(i))
-                stdin_file.write(b'\n')
-        stdin_file.flush()
-        stdin_file.seek(0)
+        # Use a temporary file to avoid deadlocks without
+        # subprocess.communicate(), which would put another copy
+        # of stdout into memory.
+        self.stdin_file = None
+        if stdin is not None:
+            self.stdin_file = tempfile.TemporaryFile(prefix='p4-stdin', mode=stdin_mode)
+            if not isinstance(stdin, list):
+                self.stdin_file.write(stdin)
+            else:
+                for i in stdin:
+                    self.stdin_file.write(encode_text_stream(i))
+                    self.stdin_file.write(b'\n')
+            self.stdin_file.flush()
+            self.stdin_file.seek(0)
 
-    p4 = subprocess.Popen(
-        cmd, stdin=stdin_file, stdout=subprocess.PIPE, *k, **kw)
+        self.skip_info = skip_info
+        self.exit_code = None
+        self.p4 = subprocess.Popen(
+            cmd, stdin=self.stdin_file, stdout=subprocess.PIPE, *k, **(kw or {}))
 
-    result = []
-    try:
+    def __iter__(self):
+        return self
+
+    def __next__(self):
         while True:
-            entry = marshal.load(p4.stdout)
+            try:
+                entry = marshal.load(self.p4.stdout)
+            except EOFError:
+                self.exit_code = self.p4.wait()
+                raise StopIteration
 
             if bytes is not str:
                 # Decode unmarshalled dict to use str keys and values. Special cases are handled below.
@@ -1045,19 +1155,29 @@ def p4CmdList(cmd, stdin=None, stdin_mode='w+b', cb=None, skip_info=False,
                 if decoded_entry.get('code') == 'error' and 'data' in decoded_entry:
                     decoded_entry['data'] = decoded_entry['data'].decode()
                 entry = decoded_entry
-            if skip_info:
+            if self.skip_info:
                 if 'code' in entry and entry['code'] == 'info':
                     continue
             for key in p4KeysContainingNonUtf8Chars():
                 if key in entry:
                     entry[key] = metadata_stream_to_writable_bytes(entry[key])
-            if cb is not None:
-                cb(entry)
-            else:
-                result.append(entry)
-    except EOFError:
-        pass
-    exitCode = p4.wait()
+            return entry
+
+    next = __next__
+
+
+def p4CmdList(cmd, stdin=None, stdin_mode='w+b', cb=None, skip_info=False,
+        errors_as_exceptions=False, *k, **kw):
+
+    stream = P4CmdStream(cmd, stdin, stdin_mode, skip_info, k, kw)
+
+    result = []
+    for entry in stream:
+        if cb is not None:
+            cb(entry)
+        else:
+            result.append(entry)
+    exitCode = stream.exit_code
     if exitCode != 0:
         if errors_as_exceptions:
             if len(result) > 0:
@@ -1227,9 +1347,6 @@ def gitConfigBool(key):
 
 def gitConfigInt(key):
     if key not in _gitConfig:
-        cmd = ["git", "config", "--int", key]
-        s = read_pipe(cmd, ignore_error=True)
-        v = s.strip()
         try:
             _gitConfig[key] = int(gitConfig(key, '--int'))
         except ValueError:
@@ -1426,6 +1543,30 @@ def chooseBlockSize(blockSize):
         return defaultBlockSize
 
 
+def p4ChangesToHead(depotPaths, startSpec):
+    """Get all changes from startSpec ("@N") up to the head with a single p4
+       changes call, instead of first asking for the last change in order to
+       split the range into blocks. Returns the sorted list of change numbers,
+       or None when the caller has to use block mode: start is not a number
+       or the first change (a full history is more likely to hit server
+       limits), or the call failed, e.g. with "Too many rows scanned".
+       """
+
+    try:
+        changeStart = int(startSpec[1:])
+    except ValueError:
+        return None
+    if changeStart <= 1:
+        return None
+
+    cmd = ['changes'] + ["%s...@%d,#head" % (p, changeStart) for p in depotPaths]
+    try:
+        result = p4CmdList(cmd, errors_as_exceptions=True)
+    except P4Exception:
+        return None
+    return sorted(set(int(entry['change']) for entry in result if 'change' in entry))
+
+
 def p4ChangesForPaths(depotPaths, changeRange, requestedBlockSize):
     assert depotPaths
 
@@ -1442,6 +1583,10 @@ def p4ChangesForPaths(depotPaths, changeRange, requestedBlockSize):
     else:
         parts = changeRange.split(',')
         assert len(parts) == 2
+        if parts[1] == '#head' and not requestedBlockSize:
+            changes = p4ChangesToHead(depotPaths, parts[0])
+            if changes is not None:
+                return changes
         try:
             changeStart, changeEnd = p4ParseNumericChangeRange(parts)
             block_size = chooseBlockSize(requestedBlockSize)
@@ -3067,6 +3212,7 @@ class View(object):
 
         # List depot file paths exclude that already cached
         fileArgs = [f['path'] for f in files if decode_path(f['path']) not in self.client_spec_path_cache]
+        fileArgs = list(collections.OrderedDict.fromkeys(fileArgs))
 
         if len(fileArgs) == 0:
             return  # All files in cache
@@ -3175,6 +3321,15 @@ class P4Sync(Command, P4UserMap):
         self.tempBranchLocation = "refs/git-p4-tmp"
         self.largeFileSystem = None
         self.suppress_meta_comment = False
+
+        # while the files of a batch of changes are printed by one p4 print:
+        # the process, and its files that no commit has asked for yet
+        self.print_stream = None
+        self.print_ready = None
+        # contents of utf16 files that p4 print -G cannot deliver, requested
+        # for a batch of changes at once: {(depot file, change): future}
+        self.utf16_prints = {}
+        self.utf16_executor = None
 
         if gitConfig('git-p4.largeFileSystem'):
             largeFileSystemConstructor = globals()[gitConfig('git-p4.largeFileSystem')]
@@ -3397,7 +3552,7 @@ class P4Sync(Command, P4UserMap):
             # just the native "NT" type.
             #
             try:
-                text = p4_read_pipe(['print', '-q', '-o', '-', '%s@%s' % (decode_path(file['depotFile']), file['change'])], raw=True)
+                text = self.printUtf16(file)
             except Exception as e:
                 if 'Translation of file content failed' in str(e):
                     type_base = 'binary'
@@ -3452,6 +3607,23 @@ class P4Sync(Command, P4UserMap):
         if self.largeFileSystem and self.largeFileSystem.isLargeFile(relPath):
             self.largeFileSystem.removeLargeFile(relPath)
 
+    def resetStreamedFile(self):
+        """Forget the file of the print stream that is being assembled."""
+        self.stream_file = {}
+        self.stream_contents = []
+        self.stream_have_file_info = False
+
+    def streamFileDone(self, file, contents):
+        """A file of the "p4 print" stream is complete: write it to
+           fast-import, or when one p4 print serves a batch of changes, keep it
+           until the commit of its change asks for it.
+           """
+        if self.print_ready is None:
+            self.streamOneP4File(file, contents)
+        else:
+            key = (file['depotFile'], file['rev'])
+            self.print_ready.setdefault(key, collections.deque()).append((file, contents))
+
     def streamP4FilesCb(self, marshalled):
         """Handle another chunk of streaming data."""
 
@@ -3489,10 +3661,8 @@ class P4Sync(Command, P4UserMap):
 
         if 'depotFile' in marshalled and self.stream_have_file_info:
             # start of a new file - output the old one first
-            self.streamOneP4File(self.stream_file, self.stream_contents)
-            self.stream_file = {}
-            self.stream_contents = []
-            self.stream_have_file_info = False
+            self.streamFileDone(self.stream_file, self.stream_contents)
+            self.resetStreamedFile()
 
         # pick up the new file information... for the
         # 'data' field we need to append to our array
@@ -3538,9 +3708,13 @@ class P4Sync(Command, P4UserMap):
             self.streamOneP4Deletion(f)
 
         if len(filesToRead) > 0:
-            self.stream_file = {}
-            self.stream_contents = []
-            self.stream_have_file_info = False
+            if self.print_ready is not None:
+                for f in filesToRead:
+                    file, contents = self.nextPrintedFile(f)
+                    self.streamOneP4File(file, contents)
+                return
+
+            self.resetStreamedFile()
 
             # curry self argument
             def streamP4FilesCbSelf(entry):
@@ -3564,6 +3738,99 @@ class P4Sync(Command, P4UserMap):
             # do the last chunk
             if 'depotFile' in self.stream_file:
                 self.streamOneP4File(self.stream_file, self.stream_contents)
+
+    def startPrintStream(self, filesPerChange):
+        """Print the files of several changes (lists of files as commit() is
+           going to write them) with a single p4 print. Their commits then
+           take their files from the stream, see nextPrintedFile().
+           """
+
+        fileArgs = []
+        for files in filesPerChange:
+            for f in files:
+                if f['action'] not in self.delete_actions:
+                    fileArgs.append(f['path'] + encode_text_stream('#{}'.format(f['rev'])))
+        if not fileArgs:
+            return
+
+        self.resetStreamedFile()
+        self.print_ready = {}
+        self.print_stream = P4CmdStream(["-x", "-", "print"], stdin=fileArgs)
+
+    def pumpPrintStream(self):
+        """Read one more entry of the print stream; at its end, complete the
+           last file.
+           """
+
+        entry = next(self.print_stream, None)
+        if entry is not None:
+            self.streamP4FilesCb(entry)
+            return
+
+        self.print_stream = None
+        if 'depotFile' in self.stream_file:
+            self.streamFileDone(self.stream_file, self.stream_contents)
+        self.resetStreamedFile()
+
+    def nextPrintedFile(self, f):
+        """Return (file, contents) as the print stream delivers them for the
+           file f of a commit, reading the stream as far as necessary. p4
+           prints in the order of its arguments, but nothing here depends on
+           it: files are matched by name and revision.
+           """
+
+        key = (f['path'], f['rev'])
+        while not self.print_ready.get(key):
+            if self.print_stream is None:
+                die("p4 print did not return %s#%s" % (decode_path(f['path']), f['rev']))
+            self.pumpPrintStream()
+        return self.print_ready[key].popleft()
+
+    def utf16PrintCmd(self, depotFile, change):
+        return ['print', '-q', '-o', '-', '%s@%s' % (decode_path(depotFile), change)]
+
+    def printUtf16(self, file):
+        """The contents of a utf16 file, as p4 print -o delivers them."""
+
+        future = self.utf16_prints.pop((file['depotFile'], file['change']), None)
+        if future is not None:
+            return future.result()
+        return p4_read_pipe(self.utf16PrintCmd(file['depotFile'], file['change']), raw=True)
+
+    def prefetchUtf16(self, descriptions, filesPerChange):
+        """Start printing the utf16 files of a batch of changes, a few at a
+           time while the print stream is being read, instead of one after the
+           other when their commit gets to them. Only a few files are
+           fetched ahead, to bound the memory used.
+           """
+
+        for details, files in zip(descriptions, filesPerChange):
+            for f in files:
+                if f['action'] in self.delete_actions:
+                    continue
+                if split_p4_type(f['type'])[0] != 'utf16':
+                    continue
+                if len(self.utf16_prints) >= 16:
+                    return
+                if self.utf16_executor is None:
+                    self.utf16_executor = p4_parallel_executor()
+                    if self.utf16_executor is None:
+                        return
+                self.utf16_prints[(f['path'], details['change'])] = \
+                    self.utf16_executor.submit(
+                        p4_read_pipe, self.utf16PrintCmd(f['path'], details['change']), raw=True)
+
+    def endPrintStream(self):
+        """Done with the batch of changes printed by startPrintStream()."""
+
+        if self.print_ready is not None:
+            while self.print_stream is not None:
+                self.pumpPrintStream()
+            self.print_ready = None
+        if self.utf16_executor is not None:
+            self.utf16_executor.shutdown()
+            self.utf16_executor = None
+            self.utf16_prints = {}
 
     def make_email(self, userid):
         if userid in self.users:
@@ -3626,7 +3893,7 @@ class P4Sync(Command, P4UserMap):
             print('Ignoring file outside of prefix: {0}'.format(path))
         return hasPrefix
 
-    def findShadowedFiles(self, files, change):
+    def shadowCheckPaths(self, files, change):
         """Perforce allows you commit files and directories with the same name,
            so you could have files //depot/foo and //depot/foo/bar both checked
            in.  A p4 sync of a repository in this state fails.  Deleting one of
@@ -3637,6 +3904,9 @@ class P4Sync(Command, P4UserMap):
            of the conflicting files is deleted we need to re-add the other one
            to make sure the git repository recovers in the same way as
            perforce.
+
+           This returns the paths, at the given change, whose files would be
+           shadowed by the deleted files; see addShadowedFiles().
            """
 
         deleted = [f for f in files if f['action'] in self.delete_actions]
@@ -3649,29 +3919,32 @@ class P4Sync(Command, P4UserMap):
                 if path == "/" or path in to_check:
                     break
                 to_check.add(path)
-        to_check = ['%s@%s' % (wildcard_encode(p), change) for p in to_check
+        return ['%s@%s' % (wildcard_encode(p), change) for p in to_check
             if self.hasBranchPrefix(p)]
+
+    def shadowStat(self, to_check):
+        return p4CmdList(["-x", "-", "fstat", "-T",
+            "depotFile,headAction,headRev,headType"], stdin=to_check)
+
+    def addShadowedFiles(self, files, stat_result):
+        for record in stat_result:
+            if record['code'] != 'stat':
+                continue
+            if record['headAction'] in self.delete_actions:
+                continue
+            files.append({
+                'action': 'add',
+                'path': record['depotFile'],
+                'rev': record['headRev'],
+                'type': record['headType']})
+
+    def findShadowedFiles(self, files, change):
+        to_check = self.shadowCheckPaths(files, change)
         if to_check:
-            stat_result = p4CmdList(["-x", "-", "fstat", "-T",
-                "depotFile,headAction,headRev,headType"], stdin=to_check)
-            for record in stat_result:
-                if record['code'] != 'stat':
-                    continue
-                if record['headAction'] in self.delete_actions:
-                    continue
-                files.append({
-                    'action': 'add',
-                    'path': record['depotFile'],
-                    'rev': record['headRev'],
-                    'type': record['headType']})
+            self.addShadowedFiles(files, self.shadowStat(to_check))
 
-    def commit(self, details, files, branch, parent="", allow_empty=False):
-        epoch = details["time"]
-        author = details["user"]
-        jobs = self.extractJobsFromCommit(details)
-
-        if self.verbose:
-            print('commit into {0}'.format(branch))
+    def filesToCommit(self, details, files):
+        """Narrow the files of a change down to those commit() writes."""
 
         files = [f for f in files
             if self.hasBranchPrefix(decode_path(f['path']))]
@@ -3680,7 +3953,52 @@ class P4Sync(Command, P4UserMap):
         if self.clientSpecDirs:
             self.clientSpecDirs.update_client_spec_path_cache(files)
 
-        files = [f for f in files if self.inClientSpec(decode_path(f['path']))]
+        return [f for f in files if self.inClientSpec(decode_path(f['path']))]
+
+    def filesToCommitForBatch(self, descriptions):
+        """filesToCommit() for several changes of which the p4 queries are
+           made together: the files shadowed by deletions are looked up
+           concurrently and the client spec is asked about all the files at
+           once.
+           """
+
+        filesPerChange = []
+        for details in descriptions:
+            files = self.extractFilesFromCommit(details)
+            filesPerChange.append([f for f in files
+                if self.hasBranchPrefix(decode_path(f['path']))])
+
+        queries = []
+        for i, details in enumerate(descriptions):
+            to_check = self.shadowCheckPaths(filesPerChange[i], details['change'])
+            if to_check:
+                queries.append((i, to_check))
+        results = p4_run_parallel(self.shadowStat, [q for _, q in queries])
+        for (i, _), stat_result in zip(queries, results):
+            self.addShadowedFiles(filesPerChange[i], stat_result)
+
+        if self.clientSpecDirs:
+            self.clientSpecDirs.update_client_spec_path_cache(
+                [f for files in filesPerChange for f in files])
+
+        return [[f for f in files if self.inClientSpec(decode_path(f['path']))]
+                for files in filesPerChange]
+
+    def commit(self, details, files, branch, parent="", allow_empty=False,
+               narrowed=False):
+        """Write a change to fast-import. The files are narrowed down to the
+           wanted ones, unless the caller already did that: narrowed.
+           """
+
+        epoch = details["time"]
+        author = details["user"]
+        jobs = self.extractJobsFromCommit(details)
+
+        if self.verbose:
+            print('commit into {0}'.format(branch))
+
+        if not narrowed:
+            files = self.filesToCommit(details, files)
 
         if gitConfigBool('git-p4.keepEmptyCommits'):
             allow_empty = True
@@ -3755,6 +4073,24 @@ class P4Sync(Command, P4UserMap):
                     print("Tag %s does not match with change %s: file count is different."
                            % (labelDetails["label"], change))
 
+    def getLabelFiles(self, label):
+        """Return {depot file: revision} for the files of a label and the
+           newest change among them.
+           """
+
+        revisions = {}
+        newestChange = 0
+        if self.verbose:
+            print("Querying files for label %s" % label)
+        for file in p4CmdList(["files"] +
+                                  ["%s...@%s" % (p, label)
+                                      for p in self.depotPaths]):
+            revisions[file["depotFile"]] = file["rev"]
+            change = int(file["change"])
+            if change > newestChange:
+                newestChange = change
+        return revisions, newestChange
+
     def getLabels(self):
         """Build a dictionary of changelists and labels, for "detect-labels"
            option.
@@ -3766,24 +4102,21 @@ class P4Sync(Command, P4UserMap):
         if len(l) > 0 and not self.silent:
             print("Finding files belonging to labels in %s" % self.depotPaths)
 
-        for output in l:
-            label = output["label"]
-            revisions = {}
-            newestChange = 0
-            if self.verbose:
-                print("Querying files for label %s" % label)
-            for file in p4CmdList(["files"] +
-                                      ["%s...@%s" % (p, label)
-                                          for p in self.depotPaths]):
-                revisions[file["depotFile"]] = file["rev"]
-                change = int(file["change"])
-                if change > newestChange:
-                    newestChange = change
-
+        # the files of one label do not depend on those of the others
+        results = p4_run_parallel(self.getLabelFiles, [output["label"] for output in l])
+        for output, (revisions, newestChange) in zip(l, results):
             self.labels[newestChange] = [output, revisions]
 
         if self.verbose:
             print("Label changes: %s" % self.labels.keys())
+
+    def getLabelInfo(self, name):
+        labelDetails = p4CmdList(['label', "-o", name])[0]
+
+        # get the most recent changelist for each file in this label
+        change = p4Cmd(["changes", "-m", "1"] + ["%s...@%s" % (p, name)
+                            for p in self.depotPaths])
+        return labelDetails, change
 
     def importP4Labels(self, stream, p4Labels):
         """Import p4 labels as git tags. A direct mapping does not exist, so
@@ -3800,9 +4133,8 @@ class P4Sync(Command, P4UserMap):
             validLabelRegexp = defaultLabelRegexp
         m = re.compile(validLabelRegexp)
 
+        names = []
         for name in p4Labels:
-            commitFound = False
-
             if not m.match(name):
                 if verbose:
                     print("label %s does not match regexp %s" % (name, validLabelRegexp))
@@ -3811,11 +4143,22 @@ class P4Sync(Command, P4UserMap):
             if name in ignoredP4Labels:
                 continue
 
-            labelDetails = p4CmdList(['label', "-o", name])[0]
+            names.append(name)
 
-            # get the most recent changelist for each file in this label
-            change = p4Cmd(["changes", "-m", "1"] + ["%s...@%s" % (p, name)
-                                for p in self.depotPaths])
+        # What the server says about one label does not depend on the others
+        labelInfos = p4_run_parallel(self.getLabelInfo, names)
+
+        # git commits of the changelists that were not imported just now
+        changelists = set(int(change['change']) for _, change in labelInfos
+                          if 'change' in change)
+        changelists -= self.committedChanges
+        if len(changelists) > 2:
+            gitCommits = gitCommitsByP4Change(changelists)
+        else:
+            gitCommits = {}
+
+        for name, (labelDetails, change) in zip(names, labelInfos):
+            commitFound = False
 
             if 'change' in change:
                 # find the corresponding git commit; take the oldest commit
@@ -3824,8 +4167,10 @@ class P4Sync(Command, P4UserMap):
                     gitCommit = ":%d" % changelist       # use a fast-import mark
                     commitFound = True
                 else:
-                    gitCommit = read_pipe(["git", "rev-list", "--max-count=1",
-                        "--reverse", r":/\[git-p4:.*change = %d\]" % changelist], ignore_error=True)
+                    if changelist not in gitCommits:
+                        gitCommits[changelist] = read_pipe(["git", "rev-list", "--max-count=1",
+                            "--reverse", r":/\[git-p4:.*change = %d\]" % changelist], ignore_error=True)
+                    gitCommit = gitCommits[changelist]
                     if len(gitCommit) == 0:
                         print("importing label %s: could not find git commit for changelist %d" % (name, changelist))
                     else:
@@ -3869,9 +4214,11 @@ class P4Sync(Command, P4UserMap):
 
         user = gitConfig("git-p4.branchUser")
 
-        for info in p4CmdList(
-            ["branches"] + (["-u", user] if len(user) > 0 else [])):
-            details = p4Cmd(["branch", "-o", info["branch"]])
+        infos = p4CmdList(
+            ["branches"] + (["-u", user] if len(user) > 0 else []))
+        allDetails = p4_run_parallel(
+            lambda info: p4Cmd(["branch", "-o", info["branch"]]), infos)
+        for info, details in zip(infos, allDetails):
             viewIdx = 0
             while "View%s" % viewIdx in details:
                 paths = details["View%s" % viewIdx].split(" ")
@@ -4023,10 +4370,54 @@ class P4Sync(Command, P4UserMap):
                 return commit
         return None
 
+    def describeChanges(self, changes):
+        """Generate (change, description, files) for each of the changes.
+           Descriptions are requested a batch of changes at a time. Unless
+           --detect-branches is used, the p4 queries that commit() would make
+           for each change are also made once per batch: files is then the
+           list of files to commit, and the contents of all the files of the
+           batch are printed by one p4 print that the commits read as they
+           are written. Otherwise files is None and commit() asks p4 itself.
+           """
+
+        pos = 0
+        size = 32
+        while pos < len(changes):
+            batch = changes[pos:pos + size]
+            pos += len(batch)
+
+            descriptions = None
+            if len(batch) > 1:
+                descriptions = p4_describe_many(batch)
+            if descriptions is None:
+                # a single change, or p4 did not answer as expected: p4_describe()
+                # complains about the right change when it is its turn
+                for change in batch:
+                    yield change, p4_describe(change), None
+                continue
+
+            # keep the memory needed for a batch bounded
+            fileCount = sum(1 for d in descriptions for k in d if k.startswith("depotFile"))
+            if fileCount > 20000:
+                size = max(1, size // 2)
+            elif fileCount < 2000:
+                size = min(64, size * 2)
+
+            if self.detectBranches:
+                for change, description in zip(batch, descriptions):
+                    yield change, description, None
+                continue
+
+            filesPerChange = self.filesToCommitForBatch(descriptions)
+            self.startPrintStream(filesPerChange)
+            self.prefetchUtf16(descriptions, filesPerChange)
+            for change, description, files in zip(batch, descriptions, filesPerChange):
+                yield change, description, files
+            self.endPrintStream()
+
     def importChanges(self, changes, origin_revision=0):
         cnt = 1
-        for change in changes:
-            description = p4_describe(change)
+        for change, description, narrowedFiles in self.describeChanges(changes):
             self.updateOptionDict(description)
 
             if not self.silent:
@@ -4097,9 +4488,13 @@ class P4Sync(Command, P4UserMap):
                                 print("Parent of %s not found. Committing into head of %s" % (branch, parent))
                             self.commit(description, filesForCommit, branch, parent)
                 else:
-                    files = self.extractFilesFromCommit(description)
-                    self.commit(description, files, self.branch,
-                                self.initialParent)
+                    if narrowedFiles is None:
+                        files = self.extractFilesFromCommit(description)
+                        self.commit(description, files, self.branch,
+                                    self.initialParent)
+                    else:
+                        self.commit(description, narrowedFiles, self.branch,
+                                    self.initialParent, narrowed=True)
                     # only needed once, to connect to the previous commit
                     self.initialParent = ""
             except IOError:
@@ -4438,7 +4833,7 @@ class P4Sync(Command, P4UserMap):
                     b = b[len(self.projectName):]
                 self.createdBranches.add(b)
 
-        p4_check_access()
+        p4_check_access_once()
 
         self.openStreams()
 

@@ -722,6 +722,11 @@ git-p4.keepEmptyCommits::
 	A changelist that contains only excluded files will be imported
 	as an empty commit if this boolean option is set to true.
 
+git-p4.parallelQueries::
+	Number of independent read-only p4 queries, such as label lookups
+	and file content fetches, that 'git p4 sync' runs at the same time.
+	The default is 4; set it to 1 to run them one after the other.
+
 git-p4.mapUser::
 	Map a P4 user to a name and email address in Git. Use a string
 	with the following format to create a mapping:
