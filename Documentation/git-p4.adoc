@@ -800,6 +800,14 @@ git-p4.disableRebase::
 git-p4.disableP4Sync::
     Do not sync p4/master with Perforce following a submit. Implies git-p4.disableRebase.
 
+git-p4.shelveSync::
+	How to synchronize the p4 client before `--shelve` or
+	`--update-shelve`.  `full` (the default) syncs the whole client to
+	head, as a submit does.  `touched` syncs only the files changed by
+	the commits being shelved, leaving the rest of the client at its
+	previous revisions.  The value is case-sensitive.  A `p4-pre-submit`
+	hook, unless skipped with `--no-verify`, always gets a `full` sync.
+
 IMPLEMENTATION DETAILS
 ----------------------
 * Changesets from p4 are imported using Git fast-import.

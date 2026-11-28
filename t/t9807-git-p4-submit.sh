@@ -494,7 +494,7 @@ test_expect_success 'submit --shelve' '
 	) &&
 	(
 		cd "$cli" &&
-		change=$(p4 -G changes -s shelved -m 1 //depot/... | \
+		change=$(p4 -G changes -s shelved -m 1 //depot/... |
 			 marshal_dump change) &&
 		p4 describe -S $change | grep shelveme2 &&
 		p4 describe -S $change | grep 123456 &&
@@ -593,6 +593,62 @@ test_expect_success 'update a shelve involving moved and copied files' '
 		echo "unshelved and submitted change $change" &&
 		p4 changes moved/file_to_move | grep "Testing update-shelve" &&
 		p4 changes copy_of_file | grep "Testing update-shelve"
+	)
+'
+
+test_expect_success 'submit --shelve with git-p4.shelveSync=touched' '
+	test_when_finished cleanup_git &&
+	git p4 clone --dest="$git" //depot &&
+	(
+		cd "$cli" &&
+		p4 revert ... &&
+		cd "$git" &&
+		git config git-p4.skipSubmitEdit true &&
+		test_commit touched_a &&
+		test_commit touched_b &&
+		git p4 submit &&
+		echo second >>touched_b.t &&
+		git commit -a -m "touched_b second revision" &&
+		git p4 submit
+	) &&
+	(
+		cd "$cli" &&
+		p4 sync -f touched_b.t#1
+	) &&
+	(
+		cd "$git" &&
+		echo shelved >>touched_a.t &&
+		git commit -a -m "shelve touched_a" &&
+		git config git-p4.shelveSync touched &&
+		git p4 submit --shelve
+	) &&
+	(
+		cd "$cli" &&
+		change=$(p4 -G changes -s shelved -m 1 //depot/... |
+			 marshal_dump change) &&
+		p4 describe -S $change >describe &&
+		test_grep "touched_a.t" describe &&
+		test_grep ! "touched_b.t" describe &&
+		p4 print -q //depot/touched_a.t@=$change >shelved &&
+		test_grep "^shelved$" shelved &&
+		p4 have touched_b.t >have &&
+		test_grep "touched_b.t#1 " have
+	)
+'
+
+test_expect_success 'invalid or wrongly cased git-p4.shelveSync is rejected' '
+	test_when_finished cleanup_git &&
+	git p4 clone --dest="$git" //depot &&
+	(
+		cd "$git" &&
+		git config git-p4.skipSubmitEdit true &&
+		test_commit shelvesync_bogus &&
+		for value in bogus Touched FULL
+		do
+			git config git-p4.shelveSync $value &&
+			test_must_fail git p4 submit --shelve 2>err &&
+			test_grep "git-p4.shelveSync" err || return 1
+		done
 	)
 '
 

@@ -37,6 +37,7 @@ if sys.version_info.major < 3 and sys.version_info.minor < 7:
     sys.stderr.write("git-p4: requires Python 2.7 or later.\n")
     sys.exit(1)
 
+import collections
 import ctypes
 import errno
 import functools
@@ -325,6 +326,17 @@ def run_git_hook(cmd, param=[]):
     return subprocess.call(args) == 0
 
 
+def git_hook_exists(cmd):
+    """Return False only if git positively reports that no hook is configured
+       for the given event (git hook list: exit status 1). Any other outcome,
+       including a git without "hook list", counts as "may exist".
+       """
+    p = subprocess.Popen(["git", "hook", "list", cmd],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.communicate()
+    return p.returncode != 1
+
+
 def write_pipe(c, stdin, *k, **kw):
     if verbose:
         sys.stderr.write('Writing pipe: {}\n'.format(' '.join(c)))
@@ -542,24 +554,118 @@ def p4_sync(f, *options):
     p4_system(["sync"] + list(options) + [wildcard_encode(f)])
 
 
-def p4_add(f):
-    """Forcibly add file names with wildcards."""
-    if wildcard_present(f):
-        p4_system(["add", "-f", f])
-    else:
-        p4_system(["add", f])
+def _p4_argfile_ok(arg):
+    """True if arg can be passed as one line of a "p4 -x" argument file."""
+    arg = decode_path(arg)
+    return arg != "" and arg == arg.strip() and "\n" not in arg and "\r" not in arg
 
 
-def p4_delete(f):
-    p4_system(["delete", wildcard_encode(f)])
+def _p4_run_batched(runner, cmd, args):
+    """Run "p4 -x ARGFILE <cmd>" once for all args (de-duplicated, order
+       preserved) instead of one p4 process and server round trip per file, and
+       return the list of runner() results (a single-element list unless some
+       args cannot be expressed in an argument file, or there is only one arg,
+       in which case they are passed as plain arguments one call each).
+
+       The argument file also avoids ARG_MAX limits. A large -b batch size makes
+       p4 send everything as one command (the default is 128 per command).
+       """
+    args = list(collections.OrderedDict.fromkeys(args))
+    if not args:
+        return []
+    batched = [a for a in args if _p4_argfile_ok(a)]
+    single = [a for a in args if not _p4_argfile_ok(a)]
+    if len(batched) == 1:
+        single = batched + single
+        batched = []
+
+    results = []
+    if batched:
+        handle, name = tempfile.mkstemp(prefix='git-p4-args-')
+        try:
+            with os.fdopen(handle, 'wb') as argfile:
+                for a in batched:
+                    argfile.write(encode_text_stream(a) + b'\n')
+            results.append(runner(['-b', str(max(len(batched), 128)),
+                                   '-x', name] + cmd))
+        finally:
+            os.remove(name)
+    for a in single:
+        results.append(runner(cmd + [a]))
+    return results
+
+
+def p4_system_batch(cmd, args):
+    """Like p4_system(cmd + [arg]) for every arg, in one call."""
+    _p4_run_batched(p4_system, cmd, args)
+
+
+def p4_cmd_list_batch(cmd, args):
+    """Like p4CmdList(cmd + [arg]) for every arg, in one call. Returns the
+       concatenated result list.
+       """
+    result = []
+    for r in _p4_run_batched(p4CmdList, cmd, args):
+        result += r
+    return result
+
+
+def p4_read_pipe_batch(cmd, args):
+    """Like p4_read_pipe(cmd + [arg]) for every arg, in one call."""
+    return "".join(_p4_run_batched(p4_read_pipe, cmd, args))
+
+
+def _p4_message(entry):
+    data = entry.get('data', b'')
+    if isinstance(data, bytes):
+        data = decode_text_stream(data)
+    return data
+
+
+def p4_sync_files(files):
+    """Sync just the given workspace files to head with one p4 call. Files
+       that do not exist in the depot (added by a commit) and files that are
+       already up to date are not errors; genuine failures die.
+       """
+    synced = 0
+    for e in p4_cmd_list_batch(["sync"], [wildcard_encode(f) for f in files]):
+        code = e.get('code')
+        if code == 'stat':
+            synced += 1
+        elif code in ('error', 'info'):
+            msg = _p4_message(e).rstrip()
+            if code == 'info':
+                print(msg)
+            elif e.get('severity', 0) >= 3:
+                die("p4 sync failed: %s" % msg)
+            elif "up-to-date" not in msg and "no such file(s)" not in msg:
+                sys.stderr.write(msg + "\n")
+        if 'p4ExitCode' in e:
+            die("p4 sync of the touched files failed with exit code %d" % e['p4ExitCode'])
+    return synced
+
+
+def p4_add_files(files):
+    """Batched p4_add(): names with wildcards need "add -f"."""
+    files = list(files)
+    p4_system_batch(["add"], [f for f in files if not wildcard_present(f)])
+    p4_system_batch(["add", "-f"], [f for f in files if wildcard_present(f)])
+
+
+def p4_delete_files(files):
+    p4_system_batch(["delete"], [wildcard_encode(f) for f in files])
 
 
 def p4_edit(f, *options):
     p4_system(["edit"] + list(options) + [wildcard_encode(f)])
 
 
-def p4_revert(f):
-    p4_system(["revert", wildcard_encode(f)])
+def p4_edit_files(files, *options):
+    p4_system_batch(["edit"] + list(options), [wildcard_encode(f) for f in files])
+
+
+def p4_revert_files(files):
+    p4_system_batch(["revert"], [wildcard_encode(f) for f in files])
 
 
 def p4_reopen(type, f):
@@ -567,8 +673,8 @@ def p4_reopen(type, f):
 
 
 def p4_reopen_in_change(changelist, files):
-    cmd = ["reopen", "-c", str(changelist)] + files
-    p4_system(cmd)
+    p4_system_batch(["reopen", "-c", str(changelist)],
+                    [wildcard_encode(f) for f in files])
 
 
 def p4_move(src, dest):
@@ -680,6 +786,15 @@ def p4_keywords_regexp_for_file(file):
         return p4_keywords_regexp_for_type(type_base, type_mods)
 
 
+def p4_strip_exec_type(p4Type):
+    """Return the p4 file type without its executable bit."""
+    p4Type = re.sub(r'^([cku]?)x(.*)', r'\1\2', p4Type)
+    p4Type = re.sub(r'(.*?\+.*?)x(.*?)', r'\1\2', p4Type)
+    if p4Type[-1] == "+":
+        p4Type = p4Type[0:-1]
+    return p4Type
+
+
 def setP4ExecBit(file, mode):
     """Reopens an already open file and changes the execute bit to match the
        execute bit setting in the passed in mode.
@@ -688,13 +803,43 @@ def setP4ExecBit(file, mode):
     p4Type = "+x"
 
     if not isModeExec(mode):
-        p4Type = getP4OpenedType(file)
-        p4Type = re.sub(r'^([cku]?)x(.*)', r'\1\2', p4Type)
-        p4Type = re.sub(r'(.*?\+.*?)x(.*?)', r'\1\2', p4Type)
-        if p4Type[-1] == "+":
-            p4Type = p4Type[0:-1]
+        p4Type = p4_strip_exec_type(getP4OpenedType(file))
 
     p4_reopen(p4Type, file)
+
+
+def setP4ExecBits(modes):
+    """Batched setP4ExecBit(): modes maps already opened files to git modes.
+
+       Files that must become executable are reopened with "+x" in one call.
+       For the others one "p4 -G opened" finds the current types, and one
+       "reopen -t TYPE" per distinct stripped type reopens them. Unchanged
+       types are reopened too, as setP4ExecBit() does, because the server does
+       not treat it as a no-op (e.g. text becomes text+C).
+       """
+    execFiles = [f for f, m in modes.items() if isModeExec(m)]
+    otherFiles = [f for f, m in modes.items() if not isModeExec(m)]
+    p4_system_batch(["reopen", "-t", "+x"], [wildcard_encode(f) for f in execFiles])
+    if not otherFiles:
+        return
+
+    entries = p4_cmd_list_batch(["opened"], [wildcard_encode(f) for f in otherFiles])
+    for e in entries:
+        if 'p4ExitCode' in e:
+            die("Command failed: p4 opened (exit code %d)" % e['p4ExitCode'])
+    stats = [e for e in entries if e.get('code') == 'stat' and 'type' in e and 'depotFile' in e]
+    if len(stats) != len(set(otherFiles)):
+        # Some file is not reported as opened (or two names alias one depot
+        # file): fall back to setP4ExecBit() for its result or error.
+        for f in otherFiles:
+            setP4ExecBit(f, modes[f])
+        return
+
+    byType = {}
+    for e in stats:
+        byType.setdefault(p4_strip_exec_type(e['type']), []).append(decode_path(e['depotFile']))
+    for newType, depotFiles in byType.items():
+        p4_system_batch(["reopen", "-t", newType], depotFiles)
 
 
 def getP4OpenedType(file):
@@ -1835,7 +1980,10 @@ class P4Submit(Command, P4UserMap):
         self.conflict_behavior = None
         self.isWindows = (platform.system() == "Windows")
         self.exportLabels = False
-        self.p4HasMoveCommand = p4_has_move_command()
+        self._p4HasMoveCommand = None
+        self.upstreamSettings = None
+        self._diffTreeLines = {}
+        self._useDiffDescription = None
         self.branch = None
         self.no_verify = False
 
@@ -1845,6 +1993,51 @@ class P4Submit(Command, P4UserMap):
     def check(self):
         if len(p4CmdList(["opened", "..."])) > 0:
             die("You have files opened with perforce! Close them before starting the sync.")
+
+    @property
+    def p4HasMoveCommand(self):
+        """Evaluated lazily: it costs two p4 calls and only renames need it."""
+        if self._p4HasMoveCommand is None:
+            self._p4HasMoveCommand = p4_has_move_command()
+        return self._p4HasMoveCommand
+
+    def diffTreeLines(self, id):
+        """The diff-tree entries of a commit against its parent, cached so that
+           the up-front sync of touched files and applyCommit share one call.
+           """
+        lines = self._diffTreeLines.get(id)
+        if lines is None:
+            lines = read_pipe_lines(
+                ["git", "diff-tree", "-r"] + self.diffOpts + ["{}^".format(id), id])
+            self._diffTreeLines[id] = lines
+        return lines
+
+    def shelveSyncMode(self):
+        """git-p4.shelveSync: "full" (default, as for submit: sync the whole
+           client before shelving) or "touched" (sync only the files that the
+           commits being shelved touch).
+           """
+        value = gitConfig("git-p4.shelveSync")
+        mode = value or "full"
+        if mode not in ("full", "touched"):
+            die("Invalid value '%s' for config git-p4.shelveSync: expected 'full' or 'touched'" % value)
+        return mode
+
+    def syncTouchedFiles(self, commits):
+        """Sync to head just the depot files that the given commits touch (the
+           source and, for copies and renames, the destination of every
+           diff-tree entry) instead of the whole client path.
+           """
+        paths = []
+        for id in commits:
+            for line in self.diffTreeLines(id):
+                entry = parseDiffTreeEntry(line)
+                if entry is None:
+                    continue
+                paths.append(entry['src'])
+                if entry['dst']:
+                    paths.append(entry['dst'])
+        p4_sync_files(paths)
 
     def separate_jobs_from_description(self, message):
         """Extract and return a possible Jobs field in the commit message.  It
@@ -2016,7 +2209,9 @@ class P4Submit(Command, P4UserMap):
            outside the depot path we're committing into.
            """
 
-        upstream, settings = findUpstreamBranchPoint()
+        if self.upstreamSettings is None:
+            self.upstreamSettings = findUpstreamBranchPoint()[1]
+        settings = self.upstreamSettings
 
         template = """\
 # A Perforce Change Specification.
@@ -2112,14 +2307,26 @@ class P4Submit(Command, P4UserMap):
         if response == 'n':
             return False
 
+    def diffDescriptionIsUsed(self):
+        """The diff below the separator line is discarded when the changelist
+           is submitted. It only matters if the user can see it in the editor
+           or a hook receives the changelist file.
+           """
+        if self._useDiffDescription is None:
+            self._useDiffDescription = (
+                not gitConfigBool("git-p4.skipSubmitEdit")
+                or git_hook_exists("p4-prepare-changelist")
+                or (not self.no_verify and git_hook_exists("p4-changelist")))
+        return self._useDiffDescription
+
     def get_diff_description(self, editedFiles, filesToAdd, symlinks):
+        if not self.diffDescriptionIsUsed():
+            return ""
         # diff
         if "P4DIFF" in os.environ:
             del(os.environ["P4DIFF"])
-        diff = ""
-        for editedFile in editedFiles:
-            diff += p4_read_pipe(['diff', '-du',
-                                  wildcard_encode(editedFile)])
+        diff = p4_read_pipe_batch(['diff', '-du'],
+                                  [wildcard_encode(f) for f in sorted(editedFiles)])
 
         # new file diff
         newdiff = ""
@@ -2154,8 +2361,7 @@ class P4Submit(Command, P4UserMap):
 
         p4User, gitEmail = self.p4UserForCommit(id)
 
-        diff = read_pipe_lines(
-            ["git", "diff-tree", "-r"] + self.diffOpts + ["{}^".format(id), id])
+        diff = self.diffTreeLines(id)
         filesToAdd = set()
         filesToChangeType = set()
         filesToDelete = set()
@@ -2165,14 +2371,25 @@ class P4Submit(Command, P4UserMap):
         filesToChangeExecBit = {}
         all_files = list()
 
-        for line in diff:
-            diff = parseDiffTreeEntry(line)
+        entries = [parseDiffTreeEntry(line) for line in diff]
+
+        # Open everything that is edited in place with one "p4 edit" (a rename
+        # source must be open before "p4 move"). Opening these first does not
+        # change what the integrate/move operations below do.
+        filesToOpen = []
+        for entry in entries:
+            if entry is None:
+                continue
+            if entry['status'] == "M" or (entry['status'] == "R" and self.p4HasMoveCommand):
+                filesToOpen.append(entry['src'])
+        p4_edit_files(filesToOpen)
+
+        for diff in entries:
             modifier = diff['status']
             path = diff['src']
             all_files.append(path)
 
             if modifier == "M":
-                p4_edit(path)
                 if isModeExecChanged(diff['src_mode'], diff['dst_mode']):
                     filesToChangeExecBit[path] = diff['dst_mode']
                 editedFiles.add(path)
@@ -2211,8 +2428,7 @@ class P4Submit(Command, P4UserMap):
                 src, dest = diff['src'], diff['dst']
                 all_files.append(dest)
                 if self.p4HasMoveCommand:
-                    p4_edit(src)        # src must be open before move
-                    p4_move(src, dest)  # opens for (move/delete, move/add)
+                    p4_move(src, dest)  # opens for (move/delete, move/add); src is open
                 else:
                     p4_integrate(src, dest)
                     if diff['src_sha1'] != diff['dst_sha1']:
@@ -2284,8 +2500,7 @@ class P4Submit(Command, P4UserMap):
                     print("Patch succeesed this time with RCS keywords cleaned")
 
         if not patch_succeeded:
-            for f in editedFiles:
-                p4_revert(f)
+            p4_revert_files(sorted(editedFiles))
             return False
 
         #
@@ -2293,18 +2508,13 @@ class P4Submit(Command, P4UserMap):
         #
         system(applyPatchCmd, shell=True)
 
-        for f in filesToChangeType:
-            p4_edit(f, "-t", "auto")
-        for f in filesToAdd:
-            p4_add(f)
-        for f in filesToDelete:
-            p4_revert(f)
-            p4_delete(f)
+        p4_edit_files(sorted(filesToChangeType), "-t", "auto")
+        p4_add_files(sorted(filesToAdd))
+        p4_revert_files(sorted(filesToDelete))
+        p4_delete_files(sorted(filesToDelete))
 
         # Set/clear executable bits
-        for f in filesToChangeExecBit.keys():
-            mode = filesToChangeExecBit[f]
-            setP4ExecBit(f, mode)
+        setP4ExecBits(filesToChangeExecBit)
 
         update_shelve = 0
         if len(self.update_shelve) > 0:
@@ -2440,10 +2650,8 @@ class P4Submit(Command, P4UserMap):
                 else:
                     print("Submission cancelled, undoing p4 changes.")
                 sys.stdout.flush()
-                for f in editedFiles | filesToDelete:
-                    p4_revert(f)
+                p4_revert_files(sorted(editedFiles | filesToDelete | filesToAdd))
                 for f in filesToAdd:
-                    p4_revert(f)
                     os.remove(f)
 
             if not self.prepare_p4_only:
@@ -2543,6 +2751,7 @@ class P4Submit(Command, P4UserMap):
                 die("%s is not in git-p4.allowSubmit" % self.master)
 
         upstream, settings = findUpstreamBranchPoint()
+        self.upstreamSettings = settings
         self.depotPath = settings['depot-paths'][0]
         if len(self.origin) == 0:
             self.origin = upstream
@@ -2599,6 +2808,8 @@ class P4Submit(Command, P4UserMap):
             os.makedirs(self.clientPath)
 
         chdir(self.clientPath, is_client_path=True)
+        shelveSync = self.shelveSyncMode() if self.shelve else None
+        syncTouchedOnly = False
         if self.dry_run:
             print("Would synchronize p4 checkout in %s" % self.clientPath)
         else:
@@ -2606,6 +2817,12 @@ class P4Submit(Command, P4UserMap):
             if new_client_dir:
                 # old one was destroyed, and maybe nobody told p4
                 p4_sync("...", "-f")
+            elif shelveSync == "touched" and (self.no_verify or not git_hook_exists("p4-pre-submit")):
+                # Shelving only needs the files of the commits being shelved at
+                # head: those are synced below, once the commits are known. A
+                # p4-pre-submit hook runs in the client dir, so it still gets
+                # the full sync.
+                syncTouchedOnly = True
             else:
                 p4_sync("...")
         self.check()
@@ -2672,6 +2889,9 @@ class P4Submit(Command, P4UserMap):
         if num_shelves > 0 and num_shelves != len(commits):
             sys.exit("number of commits (%d) must match number of shelved changelist (%d)" %
                      (len(commits), num_shelves))
+
+        if syncTouchedOnly:
+            self.syncTouchedFiles(commits)
 
         if not self.no_verify:
             try:
